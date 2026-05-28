@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.32.1](https://github.com/dograh-hq/dograh/compare/dograh-v1.32.0...dograh-v1.32.1) (2026-05-28)
+
+
+### Bug Fixes
+
+* fix inbound for Cloudonix with softphone ([e695436](https://github.com/dograh-hq/dograh/commit/e695436fb364446c8b18330d5cb22e4661a4c991))
+
 ## [1.32.0](https://github.com/dograh-hq/dograh/compare/dograh-v1.31.0...dograh-v1.32.0) (2026-05-28)
 
 

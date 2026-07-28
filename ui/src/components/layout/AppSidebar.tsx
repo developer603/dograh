@@ -3,6 +3,7 @@
 import {
   AlertTriangle,
   AudioLines,
+  BookOpen,
   Brain,
   ChevronLeft,
   ChevronRight,
@@ -18,8 +19,10 @@ import {
   Settings,
   TrendingUp,
   UserRound,
+  Users,
   Workflow,
   Wrench,
+  Zap,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
@@ -70,6 +73,11 @@ type SidebarNavItem = {
    * behind an unlabelled initials button in the footer, which people miss.
    */
   action?: "signOut";
+  /**
+   * Sibling Finmozhi apps live on their own subdomains. They open in a new tab
+   * and are never highlighted as active, since navigating away leaves this app.
+   */
+  external?: boolean;
 };
 
 type SidebarNavSection = {
@@ -166,6 +174,30 @@ const NAV_SECTIONS: SidebarNavSection[] = [
       },
     ],
   },
+  {
+    // Sibling Finmozhi apps on their own subdomains.
+    label: "FINMOZHI",
+    items: [
+      {
+        title: "Automation",
+        url: "https://automation.fincover.com",
+        icon: Zap,
+        external: true,
+      },
+      {
+        title: "Knowledge Base",
+        url: "https://finmozhikb.wawa.brioworkx.com",
+        icon: BookOpen,
+        external: true,
+      },
+      {
+        title: "Finmozhi CRM",
+        url: "https://crm.wawa.brioworkx.com",
+        icon: Users,
+        external: true,
+      },
+    ],
+  },
 ];
 
 export function AppSidebar() {
@@ -197,7 +229,7 @@ export function AppSidebar() {
   };
 
   const SidebarLink = ({ item }: { item: SidebarNavItem }) => {
-    const isItemActive = !item.action && isActive(item.url);
+    const isItemActive = !item.action && !item.external && isActive(item.url);
     const Icon = item.icon;
     const showWarningDot = item.showsTelephonyWarning && hasTelephonyWarning;
 
@@ -256,6 +288,9 @@ export function AppSidebar() {
           onClick={handleMobileNavClick}
           className={cn("relative", isCollapsed && "justify-center")}
           translate="no"
+          {...(item.external
+            ? { target: "_blank", rel: "noopener noreferrer" }
+            : {})}
         >
           {isItemActive && !isCollapsed && (
             <span

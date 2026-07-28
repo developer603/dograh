@@ -64,6 +64,12 @@ type SidebarNavItem = {
   url: string;
   icon: LucideIcon;
   showsTelephonyWarning?: boolean;
+  /**
+   * Renders a button instead of a link. Used for Sign out, which is an action
+   * rather than a destination, so `url` is ignored. Upstream leaves sign-out
+   * behind an unlabelled initials button in the footer, which people miss.
+   */
+  action?: "signOut";
 };
 
 type SidebarNavSection = {
@@ -146,7 +152,18 @@ const NAV_SECTIONS: SidebarNavSection[] = [
         title: "Reports",
         url: "/reports",
         icon: FileText,
-      }
+      },
+      {
+        title: "Platform Settings",
+        url: "/settings",
+        icon: Settings,
+      },
+      {
+        title: "Sign out",
+        url: "#",
+        icon: LogOut,
+        action: "signOut",
+      },
     ],
   },
 ];
@@ -180,9 +197,30 @@ export function AppSidebar() {
   };
 
   const SidebarLink = ({ item }: { item: SidebarNavItem }) => {
-    const isItemActive = isActive(item.url);
+    const isItemActive = !item.action && isActive(item.url);
     const Icon = item.icon;
     const showWarningDot = item.showsTelephonyWarning && hasTelephonyWarning;
+
+    if (item.action === "signOut") {
+      return (
+        <SidebarMenuButton
+          tooltip={{ children: <p className="notranslate">{item.title}</p> }}
+          onClick={() => {
+            handleMobileNavClick();
+            void logout();
+          }}
+          className="rounded-xl transition-colors hover:bg-accent hover:text-accent-foreground"
+        >
+          <Icon className="h-4 w-4 shrink-0" />
+          <span
+            className={cn("notranslate min-w-0 flex-1 truncate", isCollapsed && "sr-only")}
+            translate="no"
+          >
+            {item.title}
+          </span>
+        </SidebarMenuButton>
+      );
+    }
     const tooltip = {
       children: (
         <div className="notranslate" translate="no">
@@ -320,7 +358,7 @@ export function AppSidebar() {
               className="notranslate flex items-center gap-2 px-1"
               translate="no"
             >
-              <BrandLogo mark className="h-6" />
+              <BrandLogo className="text-lg" />
               {versionInfo && (
                 <span
                   className="notranslate text-xs font-normal text-muted-foreground"

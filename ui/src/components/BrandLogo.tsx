@@ -1,11 +1,11 @@
 import { cn } from "@/lib/utils";
 
-// Reusable Dograh wordmark. Theme-aware by default: the dark logo shows on light
-// surfaces and the light/cream logo shows on dark. Pass `inverse` to force the
-// light logo on an always-dark surface (e.g. the auth brand panel). Pass `mark`
-// to render the square logo mark instead of the full wordmark (e.g. the app
-// sidebar header). Height is controlled by the caller via className (e.g.
-// "h-7"); width stays auto so each lockup keeps its aspect ratio.
+// Finmozhi wordmark. Rendered as text rather than an image so it inherits the
+// surface colour: there is no Finmozhi logo PNG, and the upstream Dograh
+// lockups are baked-in raster art in fixed colours. `inverse` forces the light
+// treatment on an always-dark surface (the auth brand panel); `mark` renders
+// the square favicon mark instead of the wordmark (the sidebar header).
+// Height comes from the caller via className (e.g. "h-7").
 export function BrandLogo({
   className,
   inverse = false,
@@ -18,21 +18,24 @@ export function BrandLogo({
   if (mark) {
     return (
       // eslint-disable-next-line @next/next/no-img-element
-      <img src="/dograh-mark.png" alt="Dograh" className={cn("w-auto select-none", className)} />
+      <img
+        src="/finmozhi-favicon.svg"
+        alt="Finmozhi"
+        className={cn("w-auto select-none", className)}
+      />
     );
   }
-  if (inverse) {
-    return (
-      // eslint-disable-next-line @next/next/no-img-element
-      <img src="/dograh-logo-inverse.png" alt="Dograh" className={cn("w-auto select-none", className)} />
-    );
-  }
+
   return (
-    <>
-      {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img src="/dograh-logo.png" alt="Dograh" className={cn("block w-auto select-none dark:hidden", className)} />
-      {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img src="/dograh-logo-inverse.png" alt="Dograh" className={cn("hidden w-auto select-none dark:block", className)} />
-    </>
+    <span
+      className={cn(
+        "notranslate inline-flex select-none items-center text-2xl font-bold leading-none tracking-tight",
+        inverse ? "text-zinc-50" : "text-foreground",
+        className
+      )}
+      translate="no"
+    >
+      Finmozhi
+    </span>
   );
 }

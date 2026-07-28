@@ -4,7 +4,6 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
-  Cell,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -25,23 +24,17 @@ interface DurationChartProps {
   data: DurationData[];
 }
 
-const COLORS = {
-  '0-10': '#dcfce7',    // green-100
-  '10-30': '#bbf7d0',   // green-200
-  '30-60': '#86efac',   // green-300
-  '60-120': '#4ade80',  // green-400
-  '120-180': '#22c55e', // green-500
-  '>180': '#16a34a',    // green-600
-};
+// Duration buckets are already ordered along the x-axis, so a colour ramp
+// restates the axis instead of adding information. One hue keeps it readable.
+const SERIES = '#9333EA';
 
 export function DurationChart({ data }: DurationChartProps) {
   const chartData = data.map((item) => ({
     ...item,
     label: `${item.bucket}s`,
-    fill: COLORS[item.bucket as keyof typeof COLORS] || '#6b7280',
   }));
 
-  const CustomTooltip = ({ active, payload }: { active?: boolean; payload?: Array<{ payload: DurationData & { label: string; fill: string } }> }) => {
+  const CustomTooltip = ({ active, payload }: { active?: boolean; payload?: Array<{ payload: DurationData & { label: string } }> }) => {
     if (active && payload && payload[0]) {
       const data = payload[0].payload;
       return (
@@ -80,11 +73,7 @@ export function DurationChart({ data }: DurationChartProps) {
                 tick={{ fontSize: 12 }}
               />
               <Tooltip content={<CustomTooltip />} />
-              <Bar dataKey="count" radius={[4, 4, 0, 0]}>
-                {chartData.map((entry, index) => (
-                  <Cell key={`cell-${index}`} fill={entry.fill} />
-                ))}
-              </Bar>
+              <Bar dataKey="count" fill={SERIES} radius={[4, 4, 0, 0]} maxBarSize={48} />
             </BarChart>
           </ResponsiveContainer>
         )}

@@ -4,7 +4,6 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
-  Cell,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -23,22 +22,15 @@ interface DispositionChartProps {
   data: DispositionData[];
 }
 
-const COLORS = [
-  '#3b82f6', // blue-500
-  '#10b981', // emerald-500
-  '#f59e0b', // amber-500
-  '#8b5cf6', // violet-500
-  '#ef4444', // red-500
-  '#6b7280', // gray-500 for "Other"
-];
+// One series, one hue. The x-axis already encodes which disposition each bar
+// is, so giving every bar its own colour adds no information - it just makes
+// the chart read as six unrelated series.
+const SERIES = '#9333EA';
 
 export function DispositionChart({ data }: DispositionChartProps) {
-  const chartData = data.map((item, index) => ({
-    ...item,
-    fill: COLORS[index % COLORS.length],
-  }));
+  const chartData = data.map((item) => ({ ...item }));
 
-  const CustomTooltip = ({ active, payload }: { active?: boolean; payload?: Array<{ payload: DispositionData & { fill: string } }> }) => {
+  const CustomTooltip = ({ active, payload }: { active?: boolean; payload?: Array<{ payload: DispositionData }> }) => {
     if (active && payload && payload[0]) {
       const data = payload[0].payload;
       return (
@@ -82,11 +74,7 @@ export function DispositionChart({ data }: DispositionChartProps) {
                 tick={{ fontSize: 12 }}
               />
               <Tooltip content={<CustomTooltip />} />
-              <Bar dataKey="count" radius={[4, 4, 0, 0]}>
-                {chartData.map((entry, index) => (
-                  <Cell key={`cell-${index}`} fill={entry.fill} />
-                ))}
-              </Bar>
+              <Bar dataKey="count" fill={SERIES} radius={[4, 4, 0, 0]} maxBarSize={48} />
             </BarChart>
           </ResponsiveContainer>
         )}

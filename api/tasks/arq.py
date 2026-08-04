@@ -70,6 +70,14 @@ class WorkerSettings:
     ]
     redis_settings = REDIS_SETTINGS
     max_jobs = 10
+    # 2026-07-27: raised 900 -> 1800. Knowledge-base ingestion polls RAGFlow for
+    # parse completion (finmozhi_kb_client.PARSE_POLL_TIMEOUT_SECONDS = 780), and
+    # DeepDOC layout recognition on a real multi-page PDF runs ~320s per page
+    # range. At 900s ARQ could kill the job mid-poll, which skips the resume
+    # bookkeeping in knowledge_base_processing.py and strands the document. This
+    # must stay comfortably above PARSE_POLL_TIMEOUT_SECONDS plus the S3 download
+    # and RAGFlow upload on either side of the wait.
+    job_timeout = 1800
 
 
 LOG_CONFIG = {

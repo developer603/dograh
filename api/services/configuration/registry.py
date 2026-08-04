@@ -1218,6 +1218,12 @@ class SpeachesTTSConfiguration(BaseTTSConfiguration):
         default=None,
         description="Usually not required for self-hosted TTS. Leave blank unless enforced.",
     )
+    language: str | None = Field(
+        default=None,
+        description="OmniVoice language name/code (e.g. 'Tamil'). Without this, "
+        "Brioworkx's OmniVoice backend falls back to its own container-level "
+        "default regardless of the text's actual script.",
+    )
 
 
 MINIMAX_TTS_MODELS = ["speech-2.8-hd", "speech-2.8-turbo"]

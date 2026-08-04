@@ -1,9 +1,33 @@
 """Knowledge Base retrieval tool for workflow execution.
 
-This module provides vector similarity search capabilities for retrieving
-relevant information from the knowledge base during conversations.
+This module provides retrieval capabilities for pulling relevant information
+from the knowledge base during conversations.
 
 Implements OpenTelemetry tracing for observability in Langfuse.
+
+finmozhi patch (2026-07-27): the chunked-document path now retrieves from
+Finmozhi KB (RAGFlow) via services/finmozhi_kb_client.retrieve() instead of
+embedding the query locally and running a pgvector search over Dograh's own
+KnowledgeBaseChunkModel table.
+
+This closes a real gap rather than just swapping backends: the 2026-07-23
+ingestion patch moved uploads to RAGFlow, but this tool was never repointed, so
+writes went to RAGFlow while reads hit a pgvector table nothing wrote to. Every
+retrieval returned zero chunks for any document uploaded after that date. Those
+stale rows were deleted 2026-07-27.
+
+Consequences worth knowing:
+  * Embeddings are now RAGFlow's concern (bge-m3 via the Brioworkx gateway), so
+    the embeddings_* arguments below are inert. They are kept in the signature
+    because run_pipeline.py still passes them positionally.
+  * Chunk relevance ordering comes from RAGFlow's composite score, optionally
+    rerank-backed (see RAGFLOW_RERANK_ID in finmozhi_kb_client).
+  * The full_document retrieval mode is UNCHANGED — full_text still lives on
+    Dograh's own document rows, so that branch still reads the local DB.
+
+Revert: restore build_embedding_service + search_similar_chunks in
+_perform_retrieval from the pre-2026-07-27 copy, and drop the bind-mount for
+this file from docker-compose.override.yml.
 """
 
 import json
@@ -13,7 +37,7 @@ from loguru import logger
 from opentelemetry import trace
 
 from api.db import db_client
-from api.services.gen_ai import build_embedding_service
+from api.services import finmozhi_kb_client
 from api.services.pipecat.tracing_config import ensure_tracing
 
 
@@ -257,43 +281,48 @@ async def _perform_retrieval(
         else:
             chunked_uuids = document_uuids
 
-        # Perform vector similarity search on chunked documents
+        # Retrieve from Finmozhi KB (RAGFlow) for chunked documents.
         if chunked_uuids is None or len(chunked_uuids) > 0:
-            if not embeddings_api_key:
-                raise ValueError(
-                    "Embeddings API key not configured. Please set your API key in "
-                    "Model Configurations > Embedding."
+            # Dograh's document_uuid is NOT RAGFlow's document id — the RAGFlow id
+            # is stashed on the Dograh document row at ingestion time. Translate,
+            # and drop any uuid we have no RAGFlow id for (a document that predates
+            # the RAGFlow cutover, or whose upload never completed) rather than
+            # silently widening the search to the entire dataset, which would leak
+            # content from documents this workflow step was not scoped to.
+            ragflow_document_ids = None
+            if chunked_uuids:
+                ragflow_document_ids = []
+                for document_uuid in chunked_uuids:
+                    document = await db_client.get_document_by_uuid(
+                        document_uuid=document_uuid,
+                        organization_id=organization_id,
+                    )
+                    ragflow_id = (
+                        (document.docling_metadata or {}).get("ragflow_document_id")
+                        if document
+                        else None
+                    )
+                    if ragflow_id:
+                        ragflow_document_ids.append(ragflow_id)
+                    else:
+                        logger.warning(
+                            f"Knowledge base document {document_uuid} has no "
+                            f"ragflow_document_id — excluding it from retrieval"
+                        )
+
+            if chunked_uuids and not ragflow_document_ids:
+                logger.warning(
+                    "None of the scoped knowledge base documents are present in "
+                    "Finmozhi KB — returning no chunks for this step"
                 )
-
-            # Search runs inside a workflow run: reuse the run's MPS correlation
-            # id. The Dograh-managed path forwards it via request metadata.
-            embedding_service = await build_embedding_service(
-                db_client=db_client,
-                provider=embeddings_provider,
-                api_key=embeddings_api_key,
-                model=embeddings_model,
-                base_url=embeddings_base_url,
-                endpoint=embeddings_endpoint,
-                api_version=embeddings_api_version,
-                correlation_id=correlation_id,
-            )
-
-            results = await embedding_service.search_similar_chunks(
-                query=query,
-                organization_id=organization_id,
-                limit=limit,
-                document_uuids=chunked_uuids if chunked_uuids else None,
-            )
-
-            for result in results:
-                chunk_info = {
-                    "text": result.get("contextualized_text")
-                    or result.get("chunk_text"),
-                    "filename": result.get("filename"),
-                    "similarity": round(result.get("similarity", 0), 4),
-                    "chunk_index": result.get("chunk_index"),
-                }
-                chunks.append(chunk_info)
+            else:
+                chunks.extend(
+                    await finmozhi_kb_client.retrieve(
+                        question=query,
+                        limit=limit,
+                        ragflow_document_ids=ragflow_document_ids,
+                    )
+                )
 
         logger.info(
             f"Knowledge base retrieval: query='{query}', "

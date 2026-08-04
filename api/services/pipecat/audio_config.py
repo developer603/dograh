@@ -84,6 +84,13 @@ def create_audio_config(transport_type: str) -> AudioConfig:
     from api.services.telephony import registry
 
     telephony_spec = registry.get_optional(transport_type)
+    # out_rate = sample rate of audio handed to the transport for playback (TTS).
+    # For WebRTC we raise it to 24 kHz to match the OmniVoice TTS native rate, so
+    # high-quality 24 kHz speech reaches the browser WITHOUT a 24->16 kHz
+    # downsample (the prior clarity bottleneck). Input/VAD/pipeline stay at
+    # 16 kHz (VAD requires <=16 kHz; STT input is 16 kHz). AudioConfig supports
+    # an independent transport_out rate; Opus encodes 24 kHz fine.  [finmozhi patch]
+    out_rate = None
     if telephony_spec is not None:
         rate = telephony_spec.transport_sample_rate
     elif transport_type in (
@@ -91,6 +98,7 @@ def create_audio_config(transport_type: str) -> AudioConfig:
         WorkflowRunMode.SMALLWEBRTC.value,
     ):
         rate = 16000
+        out_rate = 24000
     else:
         logger.warning(
             f"Unknown transport type: {transport_type}, using default config"
@@ -99,7 +107,7 @@ def create_audio_config(transport_type: str) -> AudioConfig:
 
     return AudioConfig(
         transport_in_sample_rate=rate,
-        transport_out_sample_rate=rate,
+        transport_out_sample_rate=out_rate or rate,
         vad_sample_rate=rate,
-        pipeline_sample_rate=rate,
+        pipeline_sample_rate=min(rate, 16000),
     )

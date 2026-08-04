@@ -3,6 +3,7 @@ from typing import Optional
 
 from fastapi import HTTPException
 from loguru import logger
+from pipecat.utils.text.xml_function_tag_filter import XMLFunctionTagFilter
 
 from api.db import db_client
 from api.enums import WorkflowRunMode
@@ -60,7 +61,7 @@ from api.services.pipecat.service_factory import (
     create_llm_service_from_provider,
     create_realtime_llm_service,
     create_stt_service,
-    create_tts_service,
+    create_tts_service as create_upstream_tts_service,
     stt_uses_external_turns,
 )
 from api.services.pipecat.tracing_config import (
@@ -68,7 +69,37 @@ from api.services.pipecat.tracing_config import (
 )
 from api.services.pipecat.transcript_log_coordinator import TranscriptLogCoordinator
 from api.services.pipecat.transport_setup import create_webrtc_transport
+from api.services.pipecat.brioworkx_tts import BrioworkxTTSService
+from pipecat.services.speaches.tts import SpeachesTTSSettings
 from api.services.pipecat.worker_runner import run_pipeline_worker
+
+
+def create_tts_service(user_config, audio_config, correlation_id=None):
+    """Route Brioworkx OmniVoice through its canonical authenticated endpoint."""
+    base_url = (getattr(user_config.tts, "base_url", None) or "").rstrip("/")
+    provider = getattr(user_config.tts.provider, "value", user_config.tts.provider)
+    if provider == "speaches" and ("ai-platform.fincover.com" in base_url or "/ai-platform" in base_url or "brioworkx-gateway" in base_url):
+        return BrioworkxTTSService(
+            gateway_url=base_url, api_key=user_config.tts.api_key,
+            settings=SpeachesTTSSettings(
+                model=user_config.tts.model, voice=user_config.tts.voice, speed=user_config.tts.speed,
+                # Without this the OmniVoice backend falls back to its container-level
+                # TTS_LANGUAGE env default (english on this deploy) regardless of the
+                # text's actual script - Tamil-script text rendered with English
+                # phonetics is what produced the "correct words, broken-sounding audio"
+                # symptom on run 1125/1127.
+                language=getattr(user_config.tts, "language", None),
+            ),
+            # text_filters=[] here (instead of [XMLFunctionTagFilter()], as the
+            # standard SpeachesTTSService path uses) let inline <function=...>
+            # transition-tag markup - and malformed fragments of it when the
+            # LLM doesn't wrap it exactly right - reach TTS unfiltered. Seen
+            # live on run 1129: the model's routing decision leaked as the
+            # literal spoken text "right_person", which OmniVoice's own text
+            # normalization then mangled further into "rightpe₹on".
+            text_filters=[XMLFunctionTagFilter()], skip_aggregator_types=["recording_router", "recording"], silence_time_s=1.0,
+        )
+    return create_upstream_tts_service(user_config, audio_config, correlation_id=correlation_id)
 from api.services.pipecat.ws_sender_registry import get_ws_sender
 from api.services.telephony import registry as telephony_registry
 from api.services.workflow.dto import ReactFlowDTO
@@ -116,6 +147,69 @@ ensure_tracing()
 
 DEFAULT_USER_TURN_STOP_TIMEOUT = 5.0
 EXTERNAL_TURN_USER_STOP_TIMEOUT = 30.0
+_TAMIL_LANGUAGE_ALIASES = {"ta", "tam", "tamil", "தமிழ்"}
+
+
+def _is_tamil_language(language: object) -> bool:
+    if language is None:
+        return False
+    return str(language).strip().lower() in _TAMIL_LANGUAGE_ALIASES
+
+
+def _force_tamil_stt_language(user_config, language: object, workflow_run_id: int) -> bool:
+    """Bias Whisper-compatible STT to Tamil for Tamil workflows."""
+    if not _is_tamil_language(language):
+        return False
+
+    stt_config = getattr(user_config, "stt", None)
+    if stt_config is None:
+        return False
+
+    for field_name in ("language", "transcription_language"):
+        if hasattr(stt_config, field_name):
+            try:
+                setattr(stt_config, field_name, "ta")
+                logger.info(
+                    f"[language] forcing STT {field_name}='ta' for Tamil workflow run {workflow_run_id}"
+                )
+                return True
+            except Exception as exc:
+                logger.warning(
+                    f"[language] failed to set STT {field_name} for run {workflow_run_id}: {exc}"
+                )
+
+    extra_body = getattr(stt_config, "extra_body", None)
+    if isinstance(extra_body, dict):
+        extra_body["language"] = "ta"
+        logger.info(
+            f"[language] forcing STT extra_body.language='ta' for Tamil workflow run {workflow_run_id}"
+        )
+        return True
+
+    logger.warning(
+        f"[language] Tamil workflow run {workflow_run_id} has no writable STT language field"
+    )
+    return False
+
+
+def _append_tamil_code_mixed_extraction_directive(workflow_graph, language: object) -> int:
+    if not _is_tamil_language(language):
+        return 0
+
+    directive = (
+        "\n\nINPUT UNDERSTANDING RULE: The user may speak Tamil or Tamil-English code-mix. "
+        "Tamil words are valid input; do not treat Tamil speech as unrelated or unknown. "
+        "For variable extraction, accept digits, English number words, and Tamil number words as equivalent. "
+        "Examples: 'thirty five', '35', 'முப்பத்தி ஐந்து', 'என் age thirty five', and 'எனக்கு முப்பத்தி ஐந்து வயது' all mean age=35. "
+        "Normalize spoken numbers before deciding whether a required value is missing. "
+        "If a number is still unclear, ask once in Tamil for the number form, for example: 'உங்க age number-ஆ சொல்லுங்க, உதாரணம் thirty five அல்லது 35.'"
+    )
+    updated_nodes = 0
+    for node in workflow_graph.nodes.values():
+        if getattr(node, "prompt", None):
+            node.prompt = node.prompt + directive
+            updated_nodes += 1
+    return updated_nodes
 
 
 def _resolve_user_turn_stop_timeout(
@@ -222,7 +316,11 @@ def _create_realtime_user_turn_config(provider: str):
                 ],
                 stop=[SpeechTimeoutUserTurnStopStrategy(wait_for_transcript=False)],
             ),
-            SileroVADAnalyzer(params=VADParams(stop_secs=0.2)),
+            SileroVADAnalyzer(
+                params=VADParams(
+                    confidence=0.7, start_secs=0.2, stop_secs=0.2, min_volume=0.15
+                )
+            ),
         )
 
     if provider in {
@@ -608,8 +706,9 @@ async def _run_pipeline_impl(
 
     # Extract configurations from the version's workflow_configurations
     max_call_duration_seconds = DEFAULT_MAX_CALL_DURATION_SECONDS
-    max_user_idle_timeout = DEFAULT_MAX_USER_IDLE_TIMEOUT_SECONDS
+    max_user_idle_timeout = 30.0  # Finmozhi: allow callers time to hear TTS and respond
     keyterms = None  # Dictionary words for STT boosting
+    language = None  # Finmozhi workflow response language; Auto/unset preserves default
     transcript_config = run_configs.get("transcript_configuration") or {}
     include_transcript_end_timestamps = bool(
         transcript_config.get("include_end_timestamps", False)
@@ -628,6 +727,9 @@ async def _run_pipeline_impl(
                 keyterms = [
                     term.strip() for term in dictionary.split(",") if term.strip()
                 ]
+
+        if "language" in run_configs:
+            language = run_configs["language"] or None
 
     # Resolve model overrides from the version onto global org config (skip
     # when the caller already resolved it).
@@ -661,6 +763,8 @@ async def _run_pipeline_impl(
     )
     if mps_correlation_id:
         merged_call_context_vars[MPS_CORRELATION_ID_CONTEXT_KEY] = mps_correlation_id
+
+    _force_tamil_stt_language(user_config, language, workflow_run_id)
 
     # Detect realtime mode (speech-to-speech services like OpenAI Realtime, Gemini Live)
     is_realtime = user_config.is_realtime and user_config.realtime is not None
@@ -735,6 +839,34 @@ async def _run_pipeline_impl(
     await db_client.update_workflow_run(
         workflow_run_id, initial_context=merged_call_context_vars
     )
+
+    # Finmozhi: enforce the workflow language on every prompted node. Auto/unset
+    # preserves Dograh default behavior and multilingual input remains accepted.
+    if language and str(language).strip().lower() not in ("auto", ""):
+        response_language = str(language).strip()
+        language_directive = (
+            f"\n\nCRITICAL LANGUAGE RULE: You MUST respond ONLY in {response_language}. "
+            f"No matter what language the user speaks, always reply in {response_language}. "
+            "Never switch to another language."
+        )
+        updated_nodes = 0
+        for node in workflow_graph.nodes.values():
+            if getattr(node, "prompt", None):
+                node.prompt = node.prompt + language_directive
+                updated_nodes += 1
+        logger.info(
+            f"[language] enforcing {response_language!r} on {updated_nodes} node prompt(s) "
+            f"for run {workflow_run_id}"
+        )
+
+    tamil_code_mixed_nodes = _append_tamil_code_mixed_extraction_directive(
+        workflow_graph, language
+    )
+    if tamil_code_mixed_nodes:
+        logger.info(
+            f"[language] enabling Tamil/code-mixed number extraction on "
+            f"{tamil_code_mixed_nodes} node prompt(s) for run {workflow_run_id}"
+        )
 
     # Pre-call fetch: fire early so it runs concurrently with remaining setup
     pre_call_fetch_task = None
@@ -878,7 +1010,15 @@ async def _run_pipeline_impl(
         FunctionCallUserMuteStrategy(),
         CallbackUserMuteStrategy(should_mute_callback=engine.should_mute_user),
     ]
-    user_vad_analyzer = SileroVADAnalyzer(params=VADParams(stop_secs=0.2))
+    # Finmozhi: GSM uplink speech can peak below 0.15; keep the energy gate at
+    # 0.10 and let Silero confidence reject hiss. Shared by telephony and WebRTC.
+    # Raised confidence 0.55->0.7 (Pipecat's own default) after GSM line noise
+    # was repeatedly misread as speech, producing empty STT turns mid-call.
+    user_vad_analyzer = SileroVADAnalyzer(
+        params=VADParams(
+            confidence=0.7, start_secs=0.2, stop_secs=0.2, min_volume=0.10
+        )
+    )
 
     # Configure turn strategies based on STT provider, model, and workflow configuration
     if is_realtime:

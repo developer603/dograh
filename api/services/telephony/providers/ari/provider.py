@@ -6,6 +6,8 @@ The ARI WebSocket event listener runs as a separate process (ari_manager.py).
 """
 
 import json
+import os
+import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from urllib.parse import urlparse
 
@@ -14,7 +16,7 @@ from fastapi import HTTPException
 from loguru import logger
 
 from api.db import db_client
-from api.enums import TelephonyCallStatus, WorkflowRunMode
+from api.enums import WorkflowRunMode
 from api.services.telephony.base import (
     CallInitiationResult,
     NormalizedInboundData,
@@ -25,6 +27,63 @@ from api.services.telephony.providers.ari.external_pbx import create_adapter
 
 if TYPE_CHECKING:
     from fastapi import WebSocket
+
+
+# ---------------------------------------------------------------------------
+# finmozhi patch: route plain numbers out the Dinstar GSM trunk.
+#
+# Upstream builds the dial string as a bare ``PJSIP/<number>``, which makes
+# Asterisk look for a PJSIP *endpoint* literally named ``<number>`` (e.g.
+# ``+919000000000``) — that endpoint doesn't exist, so ARI returns
+# "Allocation failed". Our outbound trunk (see infrastructure/asterisk/etc/
+# pjsip.conf) is a single endpoint named ``dinstar`` whose gateway needs a
+# bare ``91`` + 10-digit MSISDN (no ``+``).
+#
+# ⚠️ ARI vs dialplan syntax: ``Dial(PJSIP/<number>@dinstar)`` is *dialplan*
+# syntax (user@endpoint). ARI's POST /channels ``endpoint`` param does NOT
+# parse that form — it reads ``PJSIP/<endpoint>/<request-uri>``. Feeding it
+# ``PJSIP/<number>@dinstar`` makes Asterisk try to build a dialog to the bare
+# URI ``dinstar`` (an invalid host) → "Could not create dialog to invalid URI
+# 'dinstar'" → HTTP 500 "Allocation failed". So we must emit the explicit
+# request-URI form: ``PJSIP/dinstar/sip:<digits>@<gateway host:port>``. The
+# endpoint ``dinstar``'s config (callerid/from_user/codecs) still applies; only
+# the request URI is overridden to carry the dialed number to the gateway.
+#
+# This helper normalizes any plain number to that form. Strings that already
+# carry an explicit technology (``SIP/`` / ``PJSIP/``) are passed through
+# untouched, so the "Use SIP endpoint instead" path still works.
+# Trunk name / gateway host are overridable via ARI_TRUNK_NAME / ARI_TRUNK_HOST.
+# ---------------------------------------------------------------------------
+ARI_TRUNK_NAME = os.environ.get("ARI_TRUNK_NAME", "dinstar")
+# Gateway SIP host:port — must match the [dinstar] AOR contact in pjsip.conf
+# (``sip:192.168.3.30:5060``).
+ARI_TRUNK_HOST = os.environ.get("ARI_TRUNK_HOST", "192.168.3.30:5060")
+
+
+def _build_pjsip_endpoint(to_number: str) -> str:
+    """Turn a raw destination into a valid ARI channel string."""
+    # Already a fully-qualified channel string → leave it alone.
+    if to_number.startswith("SIP/") or to_number.startswith("PJSIP/"):
+        return to_number
+
+    # Strip everything that isn't a digit (drops +, spaces, hyphens, parens).
+    digits = re.sub(r"\D", "", to_number)
+
+    # India MSISDN normalization: bare 10-digit -> prefix country code 91.
+    if len(digits) == 10:
+        digits = "91" + digits
+    # 11-digit national form with a trunk-access 0 (0XXXXXXXXXX) -> 91 + 10.
+    elif len(digits) == 11 and digits.startswith("0"):
+        digits = "91" + digits[1:]
+    # Anything else (already 91XXXXXXXXXX, short codes, etc.) is left as-is.
+
+    if not digits:
+        # Nothing dialable was supplied; fall back to upstream behaviour so the
+        # error surfaces clearly instead of producing a malformed dial string.
+        return f"PJSIP/{to_number}"
+
+    # ARI request-URI form (see header note) — NOT the dialplan user@endpoint.
+    return f"PJSIP/{ARI_TRUNK_NAME}/sip:{digits}@{ARI_TRUNK_HOST}"
 
 
 class ARIProvider(TelephonyProvider):
@@ -85,13 +144,9 @@ class ARIProvider(TelephonyProvider):
 
         endpoint = f"{self.base_url}/channels"
 
-        # Build the SIP endpoint string
-        # to_number can be a SIP URI or extension
-        if to_number.startswith("SIP/") or to_number.startswith("PJSIP/"):
-            sip_endpoint = to_number
-        else:
-            # Default to PJSIP technology
-            sip_endpoint = f"PJSIP/{to_number}"
+        # Build the SIP endpoint string (finmozhi patch: normalize plain
+        # numbers and route them out the configured GSM trunk).
+        sip_endpoint = _build_pjsip_endpoint(to_number)
 
         # Prepare channel creation data
         params = {
@@ -103,6 +158,7 @@ class ARIProvider(TelephonyProvider):
                     [
                         f"workflow_run_id={workflow_run_id}",
                         f"workflow_id={kwargs.get('workflow_id', '')}",
+                        f"user_id={kwargs.get('user_id', '')}",
                     ],
                 )
             ),
@@ -119,10 +175,72 @@ class ARIProvider(TelephonyProvider):
             f"via app={self.app_name}, workflow_run_id={workflow_run_id}"
         )
 
+        # Finmozhi: bot TTS reads quiet over the Dinstar/GSM trunk (RMS about
+        # -17 dBFS with a ~16 dB crest factor). VOLUME() is the wrong tool for
+        # that shape: ast_frame_adjust_volume_float() saturates, and with peaks
+        # already at ~87% FS anything above x1.15 hard-clips (x3 clipped 4% of
+        # speech samples and sounded like breakup). AGC() runs Speex's
+        # preprocessor instead, which compresses toward a target RMS on the
+        # 1-32768 scale, so it lifts quiet passages without shredding peaks.
+        # rx side added 2026-08-01. AGC(tx) above conditions the BOT's outgoing
+        # voice; these condition the CALLER's incoming audio, which is what Silero
+        # VAD and Whisper actually see. Outbound calls need them set here because
+        # an ARI originate creates the channel straight into Stasis (app=...) and
+        # never traverses the dialplan, so the DENOISE/AGC added to
+        # [from-dinstar] in infrastructure/asterisk/etc/extensions.conf covers
+        # INBOUND ONLY. Without this, outbound callers get no conditioning at all.
+        #
+        # func_speex (speexdsp) is used rather than any Python-side denoiser
+        # because the GSM uplink is 8 kHz narrowband and every available filter is
+        # a wideband model — RNNoise/DeepFilterNet 48 kHz, Koala/ai-coustics
+        # 16 kHz. Measured on real call audio (runs 1100/1097, 2026-08-01),
+        # RNNoise on this path cut noise 13.4 dB but attenuated SPEECH 22.4 dB
+        # (SNR 9.1 dB WORSE) and made Whisper fabricate a sentence that was never
+        # spoken. speexdsp was built for narrowband VoIP, so at 8 kHz it is in
+        # domain. See patches/ari_transport.py for the original measurement.
+        #
+        # AGC(rx) also matters for turn-taking: Pipecat's VAD runs min_volume=0.10
+        # against its own default of 0.6, purely because GSM uplink speech can peak
+        # below 0.15. Lifting quiet callers to a consistent level is what would let
+        # that gate move back up. Do NOT raise min_volume until this is confirmed
+        # on live calls.
+        #
+        # AGC(rx) added 2026-08-03, REVERTED 2026-08-04: after adding it, calls
+        # on BOTH the Tamil (Vidhya) and English (Sneha) workflows started
+        # sounding choppy - proving it wasn't a Tamil/TTS-language issue at all,
+        # since AGC(rx) is applied unconditionally to every outbound ARI call
+        # regardless of workflow. DENOISE(rx) was already active the day before
+        # (2026-08-01) when English was last confirmed working cleanly, so it
+        # is not implicated - only AGC(rx) is new versus that known-good state.
+        # Original rationale kept below for reference if re-attempting this.
+        #
+        # Exit criteria from the 2026-08-01 note were met on run 1125 (SIP
+        # reminder outbound, Dinstar): DENOISE alone did not break anything,
+        # but the caller track measured RMS ~1000-4000 (mostly silence between
+        # two ~2s bursts) and Whisper returned an EMPTY transcription on the
+        # raw audio - forcing language=ta on the same file recovered real
+        # speech ("நான் செல்லவேன்."), so the audio was genuinely too quiet for
+        # STT rather than absent. Started at 4000 per the prior note's
+        # instruction, not the func_speex default of 8000, specifically to
+        # avoid amplifying room noise across Pipecat's VAD min_volume=0.10 gate.
+        # func_speex docs (asterisk/funcs/func_speex.c) confirm DENOISE and AGC
+        # are independent per-direction flags meant to be combined ("DENOISE...
+        # especially useful when adjusting gains or using AGC") - that is true
+        # per the docs, but real-time AGC gain-riding can still itself produce
+        # audible pumping/breathing artifacts the docs don't warn about, which
+        # is the leading suspect for what actually regressed here.
+        channel_variables = {
+            "variables": {
+                "AGC(tx)": "8000",
+                "DENOISE(rx)": "on",
+            }
+        }
+
         async with aiohttp.ClientSession() as session:
             async with session.post(
                 endpoint,
                 params=params,
+                json=channel_variables,
                 auth=self._get_auth(),
             ) as response:
                 response_text = await response.text()
@@ -145,6 +263,9 @@ class ARIProvider(TelephonyProvider):
                     f"state={response_data.get('state')}"
                 )
 
+                if channel_id and workflow_run_id:
+                    await self._register_channel_run(channel_id, workflow_run_id)
+
                 return CallInitiationResult(
                     call_id=channel_id,
                     status=response_data.get("state", "created"),
@@ -155,6 +276,46 @@ class ARIProvider(TelephonyProvider):
                     },
                     raw_response=response_data,
                 )
+
+    async def _register_channel_run(
+        self, channel_id: str, workflow_run_id: int
+    ) -> None:
+        """Map channel -> workflow run as soon as the channel exists.
+
+        Finmozhi: ari_manager only writes this mapping while setting up
+        external media, which happens after StasisStart -- i.e. only once the
+        call is ANSWERED. A call that dies while ringing therefore leaves
+        ChannelDestroyed with no way to resolve its run, so nothing gives the
+        org concurrency slot back and it sits until rate_limiter's 1200s
+        stale timeout. Registering here closes that window: the mapping exists
+        from the moment Asterisk creates the channel. Writing it is best
+        effort -- a Redis failure must not fail the outbound call.
+        """
+        # Imported lazily: ari_manager pulls in the telephony providers package,
+        # so a module-level import here would close an import cycle.
+        try:
+            import redis.asyncio as aioredis
+
+            from api.constants import REDIS_URL
+            from api.services.telephony.ari_manager import (
+                _CHANNEL_KEY_PREFIX,
+                _CHANNEL_KEY_TTL,
+            )
+
+            client = await aioredis.from_url(REDIS_URL, decode_responses=True)
+            try:
+                await client.set(
+                    f"{_CHANNEL_KEY_PREFIX}{channel_id}",
+                    str(workflow_run_id),
+                    ex=_CHANNEL_KEY_TTL,
+                )
+            finally:
+                await client.aclose()
+        except Exception as e:
+            logger.warning(
+                f"[ARI] Could not register channel {channel_id} -> run "
+                f"{workflow_run_id}: {e}"
+            )
 
     async def get_call_status(self, call_id: str) -> Dict[str, Any]:
         """Get channel status from ARI."""
@@ -194,7 +355,7 @@ class ARIProvider(TelephonyProvider):
         return True
 
     async def get_webhook_response(
-        self, workflow_id: int, organization_id: int, workflow_run_id: int
+        self, workflow_id: int, user_id: int, workflow_run_id: int
     ) -> str:
         """ARI does not use webhook responses - call control is via REST API."""
         logger.warning(
@@ -220,12 +381,12 @@ class ARIProvider(TelephonyProvider):
         """
         # Map ARI channel states to common status format
         state_map = {
-            "Up": TelephonyCallStatus.ANSWERED,
-            "Down": TelephonyCallStatus.COMPLETED,
-            "Ringing": TelephonyCallStatus.RINGING,
-            "Ring": TelephonyCallStatus.RINGING,
-            "Busy": TelephonyCallStatus.BUSY,
-            "Unavailable": TelephonyCallStatus.FAILED,
+            "Up": "answered",
+            "Down": "completed",
+            "Ringing": "ringing",
+            "Ring": "ringing",
+            "Busy": "busy",
+            "Unavailable": "failed",
         }
 
         channel_state = data.get("channel", {}).get("state", "")
@@ -233,11 +394,11 @@ class ARIProvider(TelephonyProvider):
 
         # Determine status from event type
         if event_type == "StasisStart":
-            status = TelephonyCallStatus.ANSWERED
+            status = "answered"
         elif event_type == "StasisEnd":
-            status = TelephonyCallStatus.COMPLETED
+            status = "completed"
         elif event_type == "ChannelDestroyed":
-            status = TelephonyCallStatus.COMPLETED
+            status = "completed"
         else:
             status = state_map.get(channel_state, channel_state.lower())
 
@@ -267,7 +428,6 @@ class ARIProvider(TelephonyProvider):
         """
         from api.services.pipecat.run_pipeline import run_pipeline_telephony
 
-        # Get channel_id from workflow run context
         workflow_run = await db_client.get_workflow_run(
             workflow_run_id, organization_id=organization_id
         )
@@ -469,11 +629,8 @@ class ARIProvider(TelephonyProvider):
         # Get call transfer manager for event correlation mapping
         call_transfer_manager = await get_call_transfer_manager()
 
-        # Build SIP endpoint
-        if destination.startswith("SIP/") or destination.startswith("PJSIP/"):
-            sip_endpoint = destination
-        else:
-            sip_endpoint = f"PJSIP/{destination}"
+        # Build SIP endpoint (finmozhi patch: normalize + route via GSM trunk).
+        sip_endpoint = _build_pjsip_endpoint(destination)
 
         # Build transfer appArgs for event correlation
         app_args = f"transfer,{transfer_id}"

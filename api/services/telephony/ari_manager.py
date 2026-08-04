@@ -400,6 +400,25 @@ class ARIConnection:
                 f"channel={channel_id}, cause={cause} ({cause_txt}), tech_cause = {tech_cause}"
             )
 
+            # Finmozhi: give back the org concurrency slot when a call dies
+            # before it was ever answered.
+            #
+            # register_active_call() takes the slot at origination, but the only
+            # things that release it -- the pipeline teardown and _handle_stasis_end
+            # below -- require the channel to have ENTERED Stasis, which only
+            # happens on answer. A call that ends while ringing (cause=19 no
+            # answer, cause=34 congestion) raises ChannelDestroyed and nothing
+            # else, so the slot used to sit until rate_limiter's 1200s stale
+            # timeout and every later call was rejected 429 in the meantime.
+            # Observed on runs 1090, 1091 and 1095.
+            #
+            # The mapping is written by ARIProvider._register_channel_run() when
+            # the channel is created, so it is present even pre-answer. Only
+            # release while the run is still INITIALIZED: once it reaches
+            # RUNNING the call connected and its own teardown owns the slot.
+            # Release is idempotent, so racing that teardown is harmless.
+            await self._release_slot_if_never_answered(channel_id)
+
             # Check if this is a transfer destination that failed
             transfer_id = await self._get_transfer_id_for_channel(channel_id)
             if transfer_id:
@@ -829,6 +848,34 @@ class ARIConnection:
             logger.error(
                 f"[ARI org={self.organization_id}] Error completing bridge for "
                 f"caller {caller_channel_id} / ext {ext_channel_id}: {e}"
+            )
+
+    async def _release_slot_if_never_answered(self, channel_id: str) -> None:
+        """Release the concurrency slot of a channel destroyed before answer."""
+        try:
+            workflow_run_id = await self._get_channel_run(channel_id)
+            if not workflow_run_id:
+                return
+
+            from api.enums import WorkflowRunState
+
+            workflow_run = await db_client.get_workflow_run_by_id(int(workflow_run_id))
+            state = getattr(workflow_run, "state", None)
+            state = getattr(state, "value", state)
+            if state != WorkflowRunState.INITIALIZED.value:
+                return  # answered: pipeline / StasisEnd teardown owns the slot
+
+            if await call_concurrency.unregister_active_call(int(workflow_run_id)):
+                logger.info(
+                    f"[ARI org={self.organization_id}] Released concurrency slot "
+                    f"for run {workflow_run_id}: channel {channel_id} destroyed "
+                    f"before answer"
+                )
+            await self._delete_channel_run(channel_id)
+        except Exception as e:
+            logger.warning(
+                f"[ARI org={self.organization_id}] Could not release slot for "
+                f"destroyed channel {channel_id}: {e}"
             )
 
     async def _handle_stasis_end(self, channel_id: str, workflow_run_id: str):

@@ -10,6 +10,7 @@ The rules are simple:
 """
 
 import copy
+import re
 from typing import Any, Dict, Optional
 
 from api.schemas.ai_model_configuration import EffectiveAIModelConfiguration
@@ -22,13 +23,31 @@ MASK_MARKER = "***"  # substring that indicates a masked key
 SERVICE_SECRET_FIELDS = ("api_key", "credentials", "aws_access_key", "aws_secret_key")
 MODEL_OVERRIDE_FIELDS = ("llm", "tts", "stt", "realtime")
 
+# finmozhi PATCH 2026-05-29: the original `MASK_MARKER in k` check requires THREE
+# consecutive asterisks, but mask_key() of any secret shorter than VISIBLE_CHARS+3
+# produces fewer than 3 asterisks (e.g. mask_key("EMPTY") == "*MPTY", only 1).
+# Short api_keys (common for self-hosted endpoints that don't validate the key,
+# like vLLM with api_key="EMPTY") silently slip past the detector, so dashboard
+# save-without-edit corrupts the stored value with the masked display string.
+# This regex catches anything of the form `^\*+[^*]{0,VISIBLE_CHARS}$` — a run
+# of MASK_CHAR followed by up to VISIBLE_CHARS trailing visible chars — which
+# is exactly what mask_key() produces for ANY input length ≥ 1.
+_MASK_SHAPE_RE = re.compile(
+    rf"^{re.escape(MASK_CHAR)}+[^{re.escape(MASK_CHAR)}]{{0,{VISIBLE_CHARS}}}$"
+)
+
 
 def contains_masked_key(value: str | list[str] | None) -> bool:
-    """Return True if *value* looks like a masked placeholder."""
+    """Return True if *value* looks like a masked placeholder.
+
+    Triggers on either the legacy 3+ asterisk marker (long keys) OR the
+    full mask_key() shape `^\\*+[^*]{0,VISIBLE_CHARS}$` (short keys), so
+    short-secret round-trips like `"EMPTY"` ↔ `"*MPTY"` no longer leak.
+    """
     if value is None:
         return False
     keys = value if isinstance(value, list) else [value]
-    return any(MASK_MARKER in k for k in keys)
+    return any(MASK_MARKER in k or bool(_MASK_SHAPE_RE.match(k)) for k in keys)
 
 
 def check_for_masked_keys(config: "EffectiveAIModelConfiguration") -> None:

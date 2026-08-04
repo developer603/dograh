@@ -11,6 +11,8 @@ from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 
+from .noise_suppression import TransportNoiseFilter
+
 
 async def create_webrtc_transport(
     webrtc_connection: SmallWebRTCConnection,
@@ -24,6 +26,10 @@ async def create_webrtc_transport(
         audio_config.transport_out_sample_rate, ambient_noise_config
     )
 
+    audio_in_filter = TransportNoiseFilter(
+        source_sample_rate=audio_config.transport_in_sample_rate
+    )
+
     return SmallWebRTCTransport(
         webrtc_connection=webrtc_connection,
         params=TransportParams(
@@ -31,6 +37,7 @@ async def create_webrtc_transport(
             audio_out_enabled=True,
             audio_in_sample_rate=audio_config.transport_in_sample_rate,
             audio_out_sample_rate=audio_config.transport_out_sample_rate,
+            audio_in_filter=audio_in_filter,
             audio_out_mixer=mixer,
             **realtime_param_overrides(is_realtime),
         ),

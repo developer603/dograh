@@ -1,4 +1,22 @@
-"""API routes for knowledge base operations."""
+"""API routes for knowledge base operations.
+
+finmozhi patch (2026-07-27): the POST /knowledge-base/search endpoint was
+removed. It embedded the query with the org's configured embeddings model
+(OpenAI text-embedding-3-small, 1536-dim) and ran a pgvector similarity search
+over Dograh's own KnowledgeBaseChunkModel table. Since the 2026-07-23 ingestion
+patch (see tasks/knowledge_base_processing.py) nothing writes to that table, so
+the endpoint could only ever return empty. Its backing rows were deleted on
+2026-07-27 (1313 chunks + 9 soft-deleted documents). It had no UI caller and no
+recorded traffic. Retrieval now belongs to Finmozhi KB (RAGFlow) via
+services/finmozhi_kb_client.py.
+
+NOTE: the voice-agent retrieval tool at services/workflow/tools/knowledge_base.py
+is NOT patched and still reads the same local pgvector table, so it now returns
+no chunks. Repointing it at RAGFlow is the open follow-up.
+
+Revert: restore the search_chunks handler and the ChunkSearchRequestSchema /
+ChunkSearchResponseSchema imports from the pre-2026-07-27 copy of this file.
+"""
 
 import uuid
 from typing import Annotated, Optional
@@ -9,8 +27,6 @@ from loguru import logger
 from api.db import db_client
 from api.enums import PostHogEvent
 from api.schemas.knowledge_base import (
-    ChunkSearchRequestSchema,
-    ChunkSearchResponseSchema,
     DocumentListResponseSchema,
     DocumentResponseSchema,
     DocumentUploadRequestSchema,
@@ -18,6 +34,7 @@ from api.schemas.knowledge_base import (
     ProcessDocumentRequestSchema,
 )
 from api.sdk_expose import sdk_expose
+from api.services import finmozhi_kb_client
 from api.services.auth.depends import get_user
 from api.services.posthog_client import capture_event
 from api.services.storage import storage_fs
@@ -324,6 +341,14 @@ async def delete_document(
     """
 
     try:
+        # Look up the document FIRST (before the soft-delete below flips
+        # is_active) so we can read its ragflow_document_id and cascade the
+        # delete into Finmozhi KB.
+        document = await db_client.get_document_by_uuid(
+            document_uuid=document_uuid,
+            organization_id=user.selected_organization_id,
+        )
+
         success = await db_client.delete_document(
             document_uuid=document_uuid,
             organization_id=user.selected_organization_id,
@@ -337,6 +362,12 @@ async def delete_document(
             f"user {user.id}, org {user.selected_organization_id}"
         )
 
+        ragflow_document_id = (
+            document and document.docling_metadata or {}
+        ).get("ragflow_document_id")
+        if ragflow_document_id:
+            await finmozhi_kb_client.delete_document(ragflow_document_id)
+
         return {"success": True, "message": "Document deleted successfully"}
 
     except HTTPException:
@@ -347,108 +378,3 @@ async def delete_document(
             status_code=500, detail="Failed to delete document"
         ) from exc
 
-
-@router.post(
-    "/search",
-    response_model=ChunkSearchResponseSchema,
-    summary="Search for similar chunks",
-)
-async def search_chunks(
-    request: ChunkSearchRequestSchema,
-    user=Depends(get_user),
-):
-    """Search for document chunks similar to the query.
-
-    This endpoint uses vector similarity search to find relevant chunks.
-    Results are returned without threshold filtering - apply similarity
-    thresholds at the application layer after optional reranking.
-
-    Access Control:
-    * Users can only search documents from their organization.
-    """
-
-    try:
-        # Import here to avoid circular dependency
-        from api.services.configuration.ai_model_configuration import (
-            apply_managed_embeddings_base_url,
-            get_resolved_ai_model_configuration,
-        )
-        from api.services.gen_ai import build_embedding_service
-
-        # Try to get the organization's embeddings configuration
-        resolved_config = await get_resolved_ai_model_configuration(
-            organization_id=user.selected_organization_id,
-        )
-        effective_config = resolved_config.effective
-        embeddings_api_key = None
-        embeddings_model = None
-        embeddings_provider = None
-        embeddings_base_url = None
-        embeddings_endpoint = None
-        embeddings_api_version = None
-
-        if effective_config.embeddings:
-            embeddings_api_key = effective_config.embeddings.api_key
-            embeddings_model = effective_config.embeddings.model
-            embeddings_provider = getattr(effective_config.embeddings, "provider", None)
-            embeddings_endpoint = getattr(effective_config.embeddings, "endpoint", None)
-            embeddings_base_url = apply_managed_embeddings_base_url(
-                provider=embeddings_provider,
-                base_url=getattr(effective_config.embeddings, "base_url", None),
-            )
-            embeddings_api_version = getattr(
-                effective_config.embeddings, "api_version", None
-            )
-
-        # Manual search runs outside any workflow run, so resolve the MPS
-        # correlation id here.
-        embedding_service = await build_embedding_service(
-            db_client=db_client,
-            provider=embeddings_provider,
-            api_key=embeddings_api_key,
-            model=embeddings_model,
-            base_url=embeddings_base_url,
-            endpoint=embeddings_endpoint,
-            api_version=embeddings_api_version,
-            resolve_correlation=True,
-        )
-
-        # Perform search
-        results = await embedding_service.search_similar_chunks(
-            query=request.query,
-            organization_id=user.selected_organization_id,
-            limit=request.limit,
-            document_uuids=request.document_uuids,
-        )
-
-        # Apply similarity threshold if provided
-        if request.min_similarity is not None:
-            results = [r for r in results if r["similarity"] >= request.min_similarity]
-
-        # Convert to response schema
-        from api.schemas.knowledge_base import ChunkResponseSchema
-
-        chunks = [
-            ChunkResponseSchema(
-                id=r["id"],
-                document_id=r["document_id"],
-                chunk_text=r["chunk_text"],
-                contextualized_text=r.get("contextualized_text"),
-                chunk_index=r["chunk_index"],
-                chunk_metadata=r["chunk_metadata"],
-                filename=r["filename"],
-                document_uuid=r["document_uuid"],
-                similarity=r["similarity"],
-            )
-            for r in results
-        ]
-
-        return ChunkSearchResponseSchema(
-            chunks=chunks,
-            query=request.query,
-            total_results=len(chunks),
-        )
-
-    except Exception as exc:
-        logger.error(f"Error searching chunks: {exc}")
-        raise HTTPException(status_code=500, detail="Failed to search chunks") from exc

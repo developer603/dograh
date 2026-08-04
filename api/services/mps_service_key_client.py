@@ -241,12 +241,19 @@ class MPSServiceKeyClient:
                 )
                 return False
 
-    async def check_service_key_usage(self, service_key: str) -> dict:
+    async def check_service_key_usage(
+        self,
+        service_key: str,
+        organization_id: Optional[int] = None,
+        created_by: Optional[str] = None,
+    ) -> dict:
         """
         Check the usage and quota of a service key.
 
         Args:
             service_key: The service key to check usage for
+            organization_id: Organization ID (for authenticated mode)
+            created_by: User provider ID (for OSS mode)
 
         Returns:
             Dictionary containing:
@@ -310,6 +317,39 @@ class MPSServiceKeyClient:
                 )
                 raise httpx.HTTPStatusError(
                     f"Failed to get usage by created_by: {response.text}",
+                    request=response.request,
+                    response=response,
+                )
+
+    async def get_usage_by_organization(self, organization_id: int) -> dict:
+        """
+        Get aggregated usage for all service keys belonging to an organization (hosted mode).
+
+        Args:
+            organization_id: The organization's ID
+
+        Returns:
+            Dictionary containing total_credits_used and remaining_credits
+        """
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            response = await client.post(
+                f"{self.base_url}/api/v1/service-keys/usage/organization",
+                json={"organization_id": organization_id},
+                headers=self._get_headers(organization_id=organization_id),
+            )
+
+            if response.status_code == 200:
+                data = response.json()
+                return {
+                    "total_credits_used": data.get("total_credits_used", 0.0),
+                    "remaining_credits": data.get("remaining_credits", 0.0),
+                }
+            else:
+                logger.error(
+                    f"Failed to get usage by organization: {response.status_code} - {response.text}"
+                )
+                raise httpx.HTTPStatusError(
+                    f"Failed to get usage by organization: {response.text}",
                     request=response.request,
                     response=response,
                 )
@@ -382,26 +422,30 @@ class MPSServiceKeyClient:
                 response=response,
             )
 
-    async def get_billing_pricing(self, organization_id: int) -> dict:
-        """Return MPS-owned effective platform and Dograh model prices for an org."""
-        if DEPLOYMENT_MODE == "oss":
-            raise ValueError("OSS deployments do not fetch hosted billing prices")
-
+    async def get_billing_account_status(
+        self,
+        organization_id: int,
+        created_by: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Get an existing MPS v2 billing account without creating one."""
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             response = await client.get(
-                f"{self.base_url}/api/v1/billing/accounts/{organization_id}/pricing",
-                headers=self._get_headers(organization_id=organization_id),
+                f"{self.base_url}/api/v1/billing/accounts/{organization_id}/status",
+                headers=self._get_headers(
+                    organization_id=organization_id,
+                    created_by=created_by,
+                ),
             )
 
             if response.status_code == 200:
                 return response.json()
 
             logger.error(
-                "Failed to get MPS billing pricing: "
+                "Failed to get MPS billing account status: "
                 f"{response.status_code} - {response.text}"
             )
             raise httpx.HTTPStatusError(
-                f"Failed to get MPS billing pricing: {response.text}",
+                f"Failed to get MPS billing account status: {response.text}",
                 request=response.request,
                 response=response,
             )
@@ -468,7 +512,7 @@ class MPSServiceKeyClient:
             if response.status_code == 200:
                 return response.json()
 
-            logger.warning(
+            logger.error(
                 "Failed to authorize MPS workflow run start: "
                 f"{response.status_code} - {response.text}"
             )
@@ -557,15 +601,16 @@ class MPSServiceKeyClient:
                 if response.status_code == 200:
                     return response.json()
 
-                usage_not_ready = (
-                    response.status_code == 409 and "usage_not_ready" in response.text
+                should_retry = (
+                    response.status_code == 409
+                    and "usage_not_ready" in response.text
+                    and attempt < max_attempts
                 )
-                if usage_not_ready and attempt < max_attempts:
+                if should_retry:
                     await asyncio.sleep(attempt)
                     continue
 
-                log = logger.warning if usage_not_ready else logger.error
-                log(
+                logger.error(
                     "Failed to report platform usage: "
                     f"{response.status_code} - {response.text}"
                 )
@@ -676,9 +721,6 @@ class MPSServiceKeyClient:
         provider: str,
         model: Optional[str] = None,
         language: Optional[str] = None,
-        q: Optional[str] = None,
-        gender: Optional[str] = None,
-        accent: Optional[str] = None,
         organization_id: Optional[int] = None,
         created_by: Optional[str] = None,
     ) -> dict:
@@ -704,12 +746,6 @@ class MPSServiceKeyClient:
                 params["model"] = model
             if language:
                 params["language"] = language
-            if q:
-                params["q"] = q
-            if gender:
-                params["gender"] = gender
-            if accent:
-                params["accent"] = accent
             response = await client.get(
                 f"{self.base_url}/api/v1/voice-proxy/{provider}/voices",
                 headers=self._get_headers(organization_id, created_by),
@@ -770,7 +806,7 @@ class MPSServiceKeyClient:
         # Remove JSON content-type so httpx sets the correct multipart boundary.
         headers.pop("Content-Type", None)
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(300.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(900.0)) as client:
             with open(file_path, "rb") as fh:
                 files = {"file": (filename, fh.read(), content_type)}
 
